@@ -793,6 +793,16 @@
    ]
   }
  },
+ "lv_floor": {
+  "secs": 788400,
+  "until": "2026-11-02",
+  "add": true
+ },
+ "restore": {
+  "n": 1,
+  "until": "2026-11-02",
+  "wgb": 1181
+ },
  "deadline": true,
  "tomato_tower": true,
  "feature_hints": true,

@@ -1,7 +1,7 @@
 {
- "version": 1790595100,
+ "version": 1792341548,
  "files": {
-  "mascot.py": "67397352c5df66945679b95189aed2116ebaf4f3ac6633737baeb4e453a42380",
+  "mascot.py": "2bc7a7958311ec454af65ce9d22ac9103dbd526927f5e0ba538011a5c2079be2",
   "parts_hadok/arm_key.png": "0a258a5c76b0d7cde4da894426fc84ba7e404b3432b1572918e2fc7d4da30e4e",
   "parts_hadok/arm_pen.png": "f8d710b51a0d5b49591d2239ef8532466e7050bc121676b564f3cde826d50eed",
   "parts_hadok/arm_right.png": "fdc721a3768d8bbd1b51f66f48358978be76dace594fa5a3b69514b87d168cc2",
@@ -13,7 +13,7 @@
   "parts_hadok/chip_meta.json": "19d1e6c8695852c7445dbb541df4050fb3d0ca7eb0fcbfb71f30cd96c3c757d2",
   "parts_hadok/chip_movie.png": "43bfa1493af45a8adc05b455acda466b56cad4394229cd8a706ae5cde09ed642",
   "parts_hadok/chip_spoon.png": "9c1f69af5de27a78fcff161bc8cacbe21aa3ce8cc5b8ea8294517ae23925f08f",
-  "parts_hadok/config.json": "9adfa7e5e4800c04c77abb4284af754915074b5217486c5f66b26a35f5fa7d2d",
+  "parts_hadok/config.json": "8c665b5c5b46968c59a9ced31f02b6a4d0527721ce2fa627618ae3404450b1b8",
   "parts_hadok/config.json.bak": "c7393c25582f05874dc9d9ee3893d2a5d1da52b4a3cdada8e2b7f5cfd09b2b82",
   "parts_hadok/crown.png": "b1b7426a0222ac294a782cb06db6c9c4aba4e660591dd1761dc9e4da050175fc",
   "parts_hadok/desk.png": "dd37ad46240fcb42bab952e3753321d71d42bd604554341984f954d0595010df",
