@@ -3530,8 +3530,10 @@ class TeamStrip:
                 self.hwnd = int(self.top.wm_frame(), 16) if IS_WIN else 0
             except Exception:
                 self.hwnd = 0
-        for w9 in ((self.top, self.canvas) if self.canvas is not None
-                   else (self.top,)):
+        # **캔버스가 있으면 캔버스에만 건다.** 캔버스의 bindtags 에는 제 창이
+        # 들어 있어서 양쪽에 걸면 우클릭 한 번에 on_menu 가 두 번 불린다 —
+        # 맥에서 메뉴를 닫자마자 또 떴다 (지뢰 244).
+        for w9 in ((self.canvas,) if self.canvas is not None else (self.top,)):
             w9.bind("<Button-1>", self._on_press)
             w9.bind("<B1-Motion>", self._on_move)
             w9.bind("<ButtonRelease-1>", self._on_release)
@@ -5092,9 +5094,49 @@ class MacSoundPack(_MacSoundPool):
 
     맥은 어느 키를 눌렀는지 알 수 없어(카운터만 읽는다) 키별 구분은 못 한다.
     인자만 맞춰 두고 무시한다.
+
+    **타자 소리는 AVAudioEngine 한 대를 켜 둔 채로 낸다.** 준비해 둔 PCM 을
+    이미 돌고 있는 노드에 얹기만 해서, AVAudioPlayer 를 그때그때 시작할 때보다
+    키 → 실제 소리가 절반이다 (재생 호출 22ms → 0.06ms · 실측 69ms → 33ms ·
+    지뢰 245). 장치도 안 쉬므로 조용하다 치는 첫 타가 늦지 않는다. 자리를 비우면
+    (ENG_AWAY) 엔진을 내린다 — 돌고 있는 오디오는 컴퓨터의 잠들기를 막는다.
+    번들에 AVFoundation 파이썬 꾸러미가 없어도 시스템 프레임워크를 불러 클래스를
+    찾으면 된다 (지뢰 130). 못 쓰면 NSSound 로 낸다.
+    **inputNode 는 부르지 말 것** — 부르는 순간 마이크 권한을 묻는다.
     """
 
+    ENG_ROWS = 24                 # 소리 종류 상한 — 맥은 어차피 키를 못 가린다
+    ENG_FMTS = 3                  # 섞여 있어도 받아 줄 형식(샘플률·채널) 수
+    ENG_NODES = 6                 # 형식마다 겹쳐 낼 수 있는 소리 수
+    ENG_FRAMES = 256              # 장치 버퍼 — 기본 512 보다 약 11ms 빠르다
+    ENG_AWAY = 60.0               # 입력이 없으면 엔진을 내리는 초
+    ENG_TEND = 1.0                # 엔진을 살피는 간격
+    GAIN_MONO, GAIN_STEREO = 0.73, 0.82   # AVAudioPlayer 때 크기에 맞춘다 (실측)
+
+    _paths = ()
+    _bufs = ()
+    _fmts = None
+    _eng = None
+    _nodes = None
+    _dev = None
+    _closed = False
+    _bad_at = 0.0
+    _fails = 0
+    _turn9 = 0
+    _last9 = -1
+    _tend_at = 0.0
+    trail = None                  # 기록할 줄 — 키 스레드가 .keysnd.log 로 옮긴다
+    seen9 = ""                    # 키 스레드가 본 것 (기록용)
+    _keys9 = 0
+    KEYLOG_MAX = 300              # 한 번 켤 때 키마다 남기는 줄 수
+
+    def _note(self, msg):
+        t = self.trail
+        if t is not None and len(t) < 1000:
+            t.append("%.3f %s" % (time.time(), msg))
+
     def __init__(self, folder, volume=60):
+        self.folder = folder
         with open(os.path.join(folder, "config.json"), encoding="utf-8") as fp:
             cfg = json.load(fp)
         if cfg.get("key_define_type", "multi") != "multi":
@@ -5109,6 +5151,119 @@ class MacSoundPack(_MacSoundPool):
             if name.lower().endswith(".wav") and os.path.exists(p):
                 paths.append(p)
         super().__init__(paths, volume)
+        self._paths = paths       # 엔진은 키 스레드가 올린다 — 켤 때 창이 안 멈추게
+        self.trail = []
+
+    def _eng_load(self):
+        import objc
+        objc.lookUpClass("NSBundle").bundleWithPath_(
+            "/System/Library/Frameworks/AVFoundation.framework").load()
+        AF = objc.lookUpClass("AVAudioFile")
+        PB = objc.lookUpClass("AVAudioPCMBuffer")
+        URL = objc.lookUpClass("NSURL")
+        step = max(1, len(self._paths) // self.ENG_ROWS)
+        bufs, fmts = [], {}
+        for p in self._paths[::step][:self.ENG_ROWS]:
+            got = AF.alloc().initForReading_error_(URL.fileURLWithPath_(p), None)
+            f = got[0] if isinstance(got, tuple) else got
+            if f is None:
+                continue
+            fmt = f.processingFormat()
+            key = (float(fmt.sampleRate()), int(fmt.channelCount()))
+            if key not in fmts and len(fmts) >= self.ENG_FMTS:
+                continue
+            b = PB.alloc().initWithPCMFormat_frameCapacity_(fmt, int(f.length()))
+            f.readIntoBuffer_error_(b, None)
+            if int(b.frameLength()) > 0:
+                fmts.setdefault(key, fmt)
+                bufs.append((b, key))
+        if not bufs:
+            raise ValueError("엔진에 올릴 소리가 없음")
+        self._bufs, self._fmts = bufs, fmts
+
+    def _eng_up(self):
+        """엔진을 새로 세운다 — 장치가 바뀌었을 때도 이 한 길로."""
+        import objc
+        t0 = time.perf_counter()
+        self._eng_down()
+        if not self._bufs:
+            self._eng_load()
+        AE = objc.lookUpClass("AVAudioEngine")
+        PN = objc.lookUpClass("AVAudioPlayerNode")
+        dev = _mac_out_dev()
+        _mac_out_frames(dev, self.ENG_FRAMES)
+        e = AE.alloc().init()
+        mix = e.mainMixerNode()
+        mix.setOutputVolume_(self.volume / 100.0)
+        nodes = {}
+        for key, fmt in self._fmts.items():
+            row = []
+            for _ in range(self.ENG_NODES):
+                n = PN.alloc().init()
+                e.attachNode_(n)
+                e.connect_to_format_(n, mix, fmt)
+                n.setVolume_(self.GAIN_MONO if key[1] == 1 else self.GAIN_STEREO)
+                row.append(n)
+            nodes[key] = row
+        e.prepare()
+        ok = e.startAndReturnError_(None)
+        if not (ok[0] if isinstance(ok, tuple) else ok):
+            raise RuntimeError("엔진이 안 켜짐")
+        for row in nodes.values():
+            for n in row:
+                n.play()
+        self._nodes, self._dev, self._eng = nodes, dev, e
+        try:
+            f9 = e.outputNode().outputFormatForBus_(0)
+            self._note("engine up %.0fms 돌고있음=%s %s objc=%s py=%s 형식=%s 소리=%d %s" % (
+                (time.perf_counter() - t0) * 1000, e.isRunning(), _mac_out_info(dev),
+                getattr(objc, "__version__", "?"), sys.version.split()[0],
+                f9.description(), len(self._bufs), sorted(self._fmts)))
+        except Exception as ex:
+            self._note("engine up 기록 실패 %r" % (ex,))
+
+    def _eng_down(self):
+        e, self._eng = self._eng, None
+        if e is not None:
+            self._note("engine down")
+            e.stop()
+
+    def tend(self, now):
+        """엔진을 살핀다 (키 스레드가 ENG_TEND 마다) — 켜고, 내리고, 장치를 따라간다."""
+        self._tend_at = now + self.ENG_TEND
+        if self._closed:
+            return
+        if self.volume <= 0 or idle_seconds() > self.ENG_AWAY:
+            self._eng_down()
+            return
+        e = self._eng
+        if e is not None and e.isRunning() and _mac_out_dev() == self._dev:
+            return
+        if e is not None:
+            self._note("engine 다시 세움 돌고있음=%s 장치 %s→%s" % (
+                e.isRunning(), self._dev, _mac_out_dev()))
+        if now < self._bad_at:
+            return
+        try:
+            self._eng_up()
+            self._fails = 0
+        except Exception as ex:
+            self._note("engine 실패(살피기) %r" % (ex,))
+            self._bad_at = now + 5.0
+            self._fails += 1
+            if self._fails <= 3:          # 이유는 키 스레드가 남긴다
+                raise
+        if self._closed:                  # 올리는 사이에 닫혔다
+            self._eng_down()
+
+    def set_volume(self, volume):
+        super().set_volume(volume)
+        e = self._eng
+        if e is not None:
+            try:
+                e.mainMixerNode().setOutputVolume_(self.volume / 100.0)
+            except Exception:
+                pass
 
     def play(self, key, code=None):
         # **인자를 둘 받아야 한다.** 부르는 쪽은 늘
@@ -5116,13 +5271,66 @@ class MacSoundPack(_MacSoundPool):
         # `except Exception: pass` 로 감싸여 있어서 맞지 않으면 **아무 소리도
         # 안 나면서 아무 자국도 안 남는다** — 맥에서 타자 소리가 한 번도
         # 안 났던 원인 (사가 제보). 맥은 어느 키인지 몰라 code 는 안 쓴다.
+        if self.volume > 0 and not self._closed:
+            try:
+                e = self._eng
+                if (e is None or not e.isRunning()) and time.time() >= self._bad_at:
+                    self._eng_up()            # 자리를 비웠다 돌아온 첫 키
+                if self._eng is not None:
+                    i = random.randrange(len(self._bufs))
+                    if i == self._last9:
+                        i = (i + 1) % len(self._bufs)
+                    self._last9 = i
+                    b, k = self._bufs[i]
+                    row = self._nodes[k]
+                    self._turn9 += 1
+                    # 2 = 그 노드에 남은 소리를 끊는다 — 뒤에 줄을 서면 늦는다
+                    n9 = row[self._turn9 % len(row)]
+                    n9.scheduleBuffer_atTime_options_completionHandler_(b, None, 2, None)
+                    self._keys9 += 1
+                    if self._keys9 <= self.KEYLOG_MAX:
+                        try:              # 기록이 터져 소리가 두 번 나면 안 된다
+                            self._key_note(n9)
+                        except Exception as ex:
+                            self._note("key 기록 실패 %r" % (ex,))
+                    return
+                self._note("key NSSound 엔진 없음 다음시도까지 %.1f초" % (self._bad_at - time.time()))
+            except Exception as ex:
+                self._note("key NSSound 예외 %r" % (ex,))
+                self._bad_at = time.time() + 5.0
         self._fire(hash(str(key)) % max(len(self.pool), 1))
+
+    def _key_note(self, n9):
+        e = self._eng
+        rt = e.outputNode().lastRenderTime()
+        self._note("key engine %s 돌고있음=%s 노드재생=%s 표본=%s" % (
+            self.seen9, e.isRunning(), n9.isPlaying(),
+            rt.sampleTime() if rt is not None and rt.isSampleTimeValid() else None))
+
+    def _fire(self, idx):
+        """키 스레드에는 실행 루프가 없어 NSSound 가 첫 재생 뒤로 조용히 죽는다
+        (지뢰 245) — 메인 스레드에 맡긴다. 엔진을 못 쓸 때만 오는 길이다."""
+        if self.volume <= 0 or not self.pool:
+            return
+        row = self.pool[idx % len(self.pool)]
+        snd = row[self._turn[idx % len(self.pool)] % len(row)]
+        self._turn[idx % len(self.pool)] += 1
+        try:
+            snd.performSelectorOnMainThread_withObject_waitUntilDone_("stop", None, False)
+            snd.performSelectorOnMainThread_withObject_waitUntilDone_("play", None, False)
+        except Exception:
+            pass
 
     def reap(self):
         pass                      # NSSound는 스스로 정리된다
 
     def close(self):
+        self._closed = True
         self._all_stop()
+        try:
+            self._eng_down()
+        except Exception:
+            pass
 
 
 class MacPenSound(_MacSoundPool):
@@ -5705,6 +5913,7 @@ class MacInput:
 
     HID = 1                      # kCGEventSourceStateHIDSystemState (실제 하드웨어)
     KEY_DOWN = 10
+    KEY_UP = 11
     MOVED, L_DRAG, R_DRAG = 5, 6, 7
 
     def __init__(self):
@@ -5732,6 +5941,147 @@ class MacInput:
         dk, self.keys = max(keys - self.keys, 0), keys
         dm, self.moves = max(moves - self.moves, 0), moves
         return dk, dm, bool(self.cg.CGEventSourceButtonState(self.HID, 0))
+
+
+class MacKeyGate:
+    """키를 꾹 누른 자동 반복에는 소리를 안 낸다 (윈도우의 `first` 와 같은 일).
+
+    맥 카운터는 어느 키인지 모른다. 다만 자동 반복은 첫 반복까지 최소 0.2초쯤
+    떼지 않고 있어야 시작되므로, '키를 뗀 일 없이 그만큼 지나 또 눌렸다'를
+    반복으로 본다. 빠른 타자의 겹침(앞 키를 떼기 전에 다음 키)은 그보다 훨씬
+    짧아 걸리지 않는다. 떼는 순간 풀린다.
+    """
+
+    HOLD = 0.2
+
+    def __init__(self):
+        self.t = 0.0
+        self.ups = None
+        self.hold = False
+
+    def press(self, now, ups):
+        """눌림 하나 — 소리를 낼 눌림이면 True."""
+        if ups != self.ups:
+            self.hold = False
+        elif now - self.t > self.HOLD:
+            self.hold = True
+        self.t, self.ups = now, ups
+        return not self.hold
+
+
+class _MacAudioAddr(ctypes.Structure):
+    _fields_ = [("sel", ctypes.c_uint32), ("scope", ctypes.c_uint32),
+                ("el", ctypes.c_uint32)]
+
+
+_MAC_CA = None
+
+
+def _mac_ca():
+    global _MAC_CA
+    if _MAC_CA is None:
+        ca = ctypes.CDLL("/System/Library/Frameworks/CoreAudio.framework/CoreAudio")
+        p = ctypes.POINTER(_MacAudioAddr)
+        ca.AudioObjectGetPropertyData.argtypes = [
+            ctypes.c_uint32, p, ctypes.c_uint32, ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_uint32), ctypes.c_void_p]
+        ca.AudioObjectSetPropertyData.argtypes = [
+            ctypes.c_uint32, p, ctypes.c_uint32, ctypes.c_void_p,
+            ctypes.c_uint32, ctypes.c_void_p]
+        _MAC_CA = ca
+    return _MAC_CA
+
+
+def _mac_out_dev():
+    """지금 기본 출력 장치 번호."""
+    a = _MacAudioAddr(0x644F7574, 0x676C6F62, 0)      # 'dOut' · 'glob'
+    dev, size = ctypes.c_uint32(), ctypes.c_uint32(4)
+    _mac_ca().AudioObjectGetPropertyData(1, ctypes.byref(a), 0, None,
+                                         ctypes.byref(size), ctypes.byref(dev))
+    return dev.value
+
+
+def _mac_out_frames(dev, n):
+    """이 프로세스가 쓰는 장치 버퍼 크기. 안 되는 장치(블루투스 등)는 그대로 둔다."""
+    a = _MacAudioAddr(0x6673697A, 0x676C6F62, 0)      # 'fsiz' · 'glob'
+    v = ctypes.c_uint32(n)
+    _mac_ca().AudioObjectSetPropertyData(dev, ctypes.byref(a), 0, None, 4, ctypes.byref(v))
+
+
+def _mac_out_info(dev):
+    """장치 진단 — 연결 종류·표본률·버퍼·지연 (.keysnd.log 에 남긴다)."""
+    ca = _mac_ca()
+
+    def get(sel, scope, typ):
+        a = _MacAudioAddr(int.from_bytes(sel.encode(), "big"),
+                          int.from_bytes(scope.encode(), "big"), 0)
+        v, size = typ(), ctypes.c_uint32(ctypes.sizeof(typ))
+        r = ca.AudioObjectGetPropertyData(dev, ctypes.byref(a), 0, None,
+                                          ctypes.byref(size), ctypes.byref(v))
+        return v.value if r == 0 else "실패%s" % r
+
+    tran = get("tran", "glob", ctypes.c_uint32)
+    return "장치=%s 연결=%s 표본률=%s 버퍼=%s 장치지연=%s 안전여유=%s" % (
+        dev, tran.to_bytes(4, "big").decode("latin1") if isinstance(tran, int) else tran,
+        get("nsrt", "glob", ctypes.c_double), get("fsiz", "glob", ctypes.c_uint32),
+        get("ltnc", "outp", ctypes.c_uint32), get("saft", "outp", ctypes.c_uint32))
+
+
+def _mac_key_counter():
+    """카운터 읽기 — PyDLL 은 GIL 을 안 놓는다. 0.6us 짜리를 읽자고 GIL 을 놓으면
+    그리기가 끝나기를 또 기다려야 한다."""
+    from ctypes import util
+    f = ctypes.PyDLL(util.find_library("CoreGraphics")).CGEventSourceCounterForEventType
+    f.restype = ctypes.c_uint32
+    f.argtypes = [ctypes.c_uint32, ctypes.c_uint32]
+    return f
+
+
+def _mac_key_age(hid, ev):
+    """그 이벤트가 몇 ms 전에 있었나 — 감지가 실제 키보다 얼마나 늦었는지 잰다."""
+    try:
+        return "%.1f" % (float(_MAC_CG.CGEventSourceSecondsSinceLastEventType(hid, ev)) * 1000)
+    except Exception:
+        return "?"
+
+
+def _mac_realtime():
+    """이 스레드를 시간 제약 스레드로 — 코어오디오 스레드가 쓰는 정책이다.
+    보통 스레드는 4ms 를 자라고 하면 18ms 를 자서 키 감지가 12.7ms 늦었다
+    (실측 → 3.5ms · 지뢰 245). 오래 달리면 운영체제가 알아서 평범하게 내린다."""
+    class _TB(ctypes.Structure):
+        _fields_ = [("numer", ctypes.c_uint32), ("denom", ctypes.c_uint32)]
+
+    class _Policy(ctypes.Structure):
+        _fields_ = [("period", ctypes.c_uint32), ("computation", ctypes.c_uint32),
+                    ("constraint", ctypes.c_uint32), ("preemptible", ctypes.c_int32)]
+
+    libc = ctypes.CDLL(None)
+    libc.pthread_self.restype = ctypes.c_void_p
+    libc.pthread_mach_thread_np.argtypes = [ctypes.c_void_p]
+    libc.pthread_mach_thread_np.restype = ctypes.c_uint32
+    libc.thread_policy_set.argtypes = [ctypes.c_uint32, ctypes.c_uint32,
+                                       ctypes.c_void_p, ctypes.c_uint32]
+    tb = _TB()
+    libc.mach_timebase_info(ctypes.byref(tb))
+    tick = lambda ms: int(ms * 1e6 * tb.denom / tb.numer)
+    p = _Policy(tick(KEYTAP_GAP * 1000), tick(0.5), tick(KEYTAP_GAP * 1000), 1)
+    r = libc.thread_policy_set(libc.pthread_mach_thread_np(libc.pthread_self()),
+                               2, ctypes.byref(p), 4)   # 2 = TIME_CONSTRAINT · 4 칸
+    if r != 0:
+        raise OSError("thread_policy_set %s" % r)
+
+
+def _mac_no_nap():
+    """앱 낮잠으로 키 감지가 늦어지지 않게 — 받은 표는 프로세스가 끝날 때까지 든다.
+    (NSActivityUserInitiatedAllowingIdleSystemSleep)"""
+    import objc
+    global _MAC_NAP_TOKEN
+    _MAC_NAP_TOKEN = objc.lookUpClass("NSProcessInfo").processInfo(
+        ).beginActivityWithOptions_reason_(0x00EFFFFF, "keyboard sound")
+
+
+KEYTAP_GAP = 0.004           # 키를 살피는 간격 (실측 CPU 0.26%)
 
 
 def cursor_pos():
@@ -9069,12 +9419,14 @@ class Mascot:
         if self.has_clock:
             menu.add_command(label="시계 펼치기 / 접기",
                              command=self._toggle_clock)
-        if (self.timer_on and self.ws_path is None
+        # 아래 셋(초기화·복구·작업 종료)은 표시를 꺼 둬도 있어야 한다 —
+        # 측정은 늘 돌므로 하루를 끝낼 길이 필요하다 (하독 요청 11/30)
+        if (self.ws_path is None
                 and self.cfg.get("reset_menu", False)):
             # 초기화는 기본 숨김 — 작업 종료의 '새로 시작'과 겹친다.
             # 필요한 캐릭터만 config 의 reset_menu 로 켠다.
             menu.add_command(label="타이머 초기화", command=self._timer_reset)
-        if self.timer_on and self.ws_path is None:
+        if self.ws_path is None:
             # 복구는 남긴다 — 실수로 날린 기록을 되살리는 길
             menu.add_command(label="타이머 복구",
                              command=lambda: self._safe(
@@ -9099,22 +9451,21 @@ class Mascot:
         # 작업 종료는 카드에서 뺐으므로 여기가 유일한 통로다. 맨 위에 두고
         # 색과 굵기로 다른 항목과 구분한다 — 하루를 끝내는, 되돌릴 수 없는
         # 동작이라 다른 것과 같은 모양이면 눈에 안 들어온다.
-        if self.timer_on:
-            # 파스텔 테마에서도 흰 글자가 읽히도록 카드색을 조금 어둡게 쓴다
-            _bg = self._shade(self.card["fill"], 0.22)
-            # 다크 테마는 이 띠가 밝게 뒤집히므로 글자를 검정으로 (요청 —
-            # 흰 글자가 안 보였다). _dk_keep 으로 등록해 메뉴 훑기가 안 바꾼다.
-            _fg9 = _dk_keep("#101011") if self._dark else "#ffffff"
-            _abg9 = self._shade(_bg, 0.25)
-            if self._dark:
-                # 띠 색을 테마색에서 뽑으면 캐릭터·폼마다 밝게도 어둡게도
-                # 뒤집힌다 — 다크에서는 밝은 회색 띠 + 검은 글자로 못 박는다
-                _bg, _abg9 = _dk_keep("#e6e6e7"), _dk_keep("#c9c9ca")
-            menu.add_command(label="  작업 종료  ", command=self._end_workday,
-                             font=self._uf(9, True),
-                             foreground=_fg9, background=_bg,
-                             activeforeground=_fg9,
-                             activebackground=_abg9)
+        # 파스텔 테마에서도 흰 글자가 읽히도록 카드색을 조금 어둡게 쓴다
+        _bg = self._shade(self.card["fill"], 0.22)
+        # 다크 테마는 이 띠가 밝게 뒤집히므로 글자를 검정으로 (요청 —
+        # 흰 글자가 안 보였다). _dk_keep 으로 등록해 메뉴 훑기가 안 바꾼다.
+        _fg9 = _dk_keep("#101011") if self._dark else "#ffffff"
+        _abg9 = self._shade(_bg, 0.25)
+        if self._dark:
+            # 띠 색을 테마색에서 뽑으면 캐릭터·폼마다 밝게도 어둡게도
+            # 뒤집힌다 — 다크에서는 밝은 회색 띠 + 검은 글자로 못 박는다
+            _bg, _abg9 = _dk_keep("#e6e6e7"), _dk_keep("#c9c9ca")
+        menu.add_command(label="  작업 종료  ", command=self._end_workday,
+                         font=self._uf(9, True),
+                         foreground=_fg9, background=_bg,
+                         activeforeground=_fg9,
+                         activebackground=_abg9)
         menu.add_command(label="종료", command=self.close)
         self._menu = menu            # 트레이 아이콘에서도 같은 메뉴를 쓴다
         # 메뉴 항목을 고를 때도 '똑' — 항목이 스무 개가 넘어 하나하나
@@ -9123,7 +9474,15 @@ class Mascot:
         self._safe("menu_tick", self._menu_tick_wrap, menu)
         # grab_release를 안 하면 메뉴를 닫은 뒤에도 마우스를 붙잡고 있어
         # 다음 클릭이 엉뚱하게 먹힌다
+        self._strip_rc_last = None   # 띠로 돌려보낸 마지막 우클릭 (같은 사건 두 번 방지)
+
         def _pop(e):
+            # 띠 위를 누른 우클릭이 이 창으로 샜으면 띠 메뉴로 (지뢰 244)
+            try:
+                if self._strip_rc(e):
+                    return
+            except Exception:
+                self._log_error("strip_rc")
             # 카드 위 내 각오 말풍선을 우클릭하면 메뉴 대신 **고치는 창**을
             # 연다 (요청). _safe 는 돌려주는 값이 없어 여기서 직접 감싼다.
             try:
@@ -9138,6 +9497,11 @@ class Mascot:
 
         self.canvas.bind("<Button-3>", _pop)
         self._menu_pop = _pop        # 몸 레이어 창도 같은 것을 쓴다
+        if IS_MAC:
+            # 우클릭 처리가 없는 창(환경설정 등)이 key 창일 때도 띠로 돌려보낸다
+            for ev9 in ("<Button-3>", "<Button-2>"):
+                self.root.bind_all(ev9, lambda e: self._safe(
+                    "strip_rc", self._strip_rc, e), add="+")
         self.tray = None
         self._tray_q = []            # 트레이 스레드가 넣고 그리기 루프가 뺀다
         self._safe("tray", self._tray_setup)
@@ -9268,6 +9632,10 @@ class Mascot:
                 self._macin = MacInput()
             except Exception:
                 self._macin = None
+            self._keytap_stop = False
+            self._keytap_on = False
+            if self._macin is not None:
+                self._safe("keytap", self._keytap_start)
 
         # ── 그림자 레이어 창 ─────────────────────────────────────────────
         self.root.update_idletasks()
@@ -9347,12 +9715,13 @@ class Mascot:
         self._fg_checked = 0.0
         self._fg_work = False
         self.state_path = os.path.join(self.state_dir, ".timer_state.json")
-        if self.timer_on:
-            # 연동 중이어도 **획·키·클릭·거리와 기준점은 불러와야 한다.**
-            # 에이전트 몫은 누적 시간(seconds)뿐이다. 예전에는 레벨만
-            # 불러와서, 껐다 켤 때마다 브리핑의 획·키·클릭이 0으로
-            # 돌아갔다 (지뢰 69의 짝 — 저장은 고쳤는데 불러오기가 빠졌다).
-            self._timer_load(secs=(self.ws_path is None))
+        # 타이머 **표시**를 꺼도 기록은 불러온다 — 측정은 늘 돈다 (하독 요청
+        # 11/30: 표시를 끄면 재기까지 멈춰, 숨긴 동안 그린 시간이 사라졌다).
+        # 연동 중이어도 **획·키·클릭·거리와 기준점은 불러와야 한다.**
+        # 에이전트 몫은 누적 시간(seconds)뿐이다. 예전에는 레벨만
+        # 불러와서, 껐다 켤 때마다 브리핑의 획·키·클릭이 0으로
+        # 돌아갔다 (지뢰 69의 짝 — 저장은 고쳤는데 불러오기가 빠졌다).
+        self._timer_load(secs=(self.ws_path is None))
         self._lv_seen = self._level()
         # 혼자 재는 캐릭터는 지금 누적을 기준으로 잡아 둔다 — 안 그러면 켤
         # 때마다 첫 프레임 몫을 한 번씩 흘린다. 연동 중이면 첫 틱에 에이전트
@@ -11806,6 +12175,86 @@ class Mascot:
             return None
         return 3584 + (sc & 0xFF) if sc > 0xFF else sc
 
+    def _keytap_start(self):
+        """맥 타자 소리를 그리기에서 떼어 낸다.
+
+        맥은 키를 프레임마다 세었다. 프레임이 평소 12fps 라 소리가 평균
+        55ms·최대 468ms 늦고 프레임 박자에 맞춰 '탁.. 탁..' 끊겼으며, 한
+        프레임에 겹친 타는 사라졌다 (사가 제보 · 지뢰 245). 이 스레드가 카운터를
+        직접 보고 소리를 낸다 — 통계·표정은 그대로 프레임이 센다. **Tk 는
+        건드리지 말 것** (지뢰 150). 카운터 읽기는 0.6us 다.
+
+        별도 프로세스로 빼 봤지만 쓰지 말 것 — 실제 소리를 재니 차이가 없었고,
+        실행 루프가 없으면 플레이어가 첫 재생 뒤로 조용히 죽는다 (지뢰 245).
+        """
+        if _MAC_CG is None:
+            return
+        self._keytap_on = True          # 프레임은 이제 소리를 안 낸다
+        self._keytap_stop = False
+        sys.setswitchinterval(0.001)    # 그리기가 GIL 을 오래 안 쥐게 (기본 5ms)
+        try:
+            _mac_no_nap()
+        except Exception:
+            self._log_error("keytap_nap")
+        threading.Thread(target=self._keytap_run, daemon=True).start()
+
+    def _keytap_run(self):
+        import objc
+        try:
+            _mac_realtime()
+        except Exception:
+            self._log_error("keytap_rt")
+        count = _mac_key_counter()
+        hid, down, up = MacInput.HID, MacInput.KEY_DOWN, MacInput.KEY_UP
+        gate = MacKeyGate()
+        last = int(count(hid, down))
+        fails = 0
+        while not self._keytap_stop:
+            time.sleep(KEYTAP_GAP)
+            try:
+                n = int(count(hid, down))
+                sp = self.sndpack
+                now = time.time()
+                if n == last and now < getattr(sp, "_tend_at", now + 1):
+                    continue
+                with objc.autorelease_pool():
+                    if n != last:
+                        step, last = n - last, n
+                        ups = int(count(hid, up))
+                        go = gate.press(now, ups)
+                        if sp is not None:
+                            sp.seen9 = "n=%d+%d 뗌=%d 눌린지=%sms" % (
+                                n, step, ups, _mac_key_age(hid, down))
+                            if go:
+                                sp.play(n)
+                            else:
+                                sp._note("key 막음(꾹 누름) " + sp.seen9)
+                    elif sp is not None:
+                        sp.tend(now)
+                        self._keysnd_flush(sp)
+                fails = 0
+            except Exception:
+                fails += 1
+                self._log_error("keytap")
+                if fails > 5:             # 이것도 안 되면 프레임이 낸다
+                    self._keytap_on = False
+                    return
+
+    def _keysnd_flush(self, sp):
+        """소리 기록을 파일로 — 사가 제보처럼 화면만으로 안 갈리는 것을 친구 쪽에서 가른다."""
+        t = getattr(sp, "trail", None)
+        if not t:
+            return
+        path = os.path.join(self.state_dir, ".keysnd.log")
+        try:
+            lines = [t.pop(0) for _ in range(len(t))]
+            if os.path.exists(path) and os.path.getsize(path) > 256 * 1024:
+                os.replace(path, path + ".1")
+            with open(path, "a", encoding="utf-8") as fp:
+                fp.write("\n".join(lines) + "\n")
+        except Exception:
+            pass
+
     def _poll_mac_input(self):
         """맥: 리스너 콜백 대신 카운터 변화를 읽어 같은 상태를 만든다."""
         mi = self._macin
@@ -11817,7 +12266,8 @@ class Mascot:
             self.key_events += dk
             self.stat["keys"] = self.stat.get("keys", 0) + dk
             sp = self.sndpack
-            if sp is not None:
+            # 소리는 키 스레드가 낸다 (_keytap_run). 스레드가 없을 때만 여기서.
+            if sp is not None and not getattr(self, "_keytap_on", False):
                 try:
                     sp.play(self.key_events)      # 한 프레임에 한 번만
                 except Exception:
@@ -12918,10 +13368,10 @@ class Mascot:
                 except Exception:
                     pass
                 self._stk_after = None
-            if self.timer_on:
-                # 연동 중이어도 저장한다 — 시간은 에이전트가 주지만
-                # 획·클릭·되돌리기·거리는 캐릭터만 세기 때문이다.
-                self._timer_save()
+            # 표시를 꺼 둬도 저장한다 — 측정은 늘 돈다 (하독 요청).
+            # 연동 중이어도 저장한다 — 시간은 에이전트가 주지만
+            # 획·클릭·되돌리기·거리는 캐릭터만 세기 때문이다.
+            self._timer_save()
             if self._amb is not None:
                 try:
                     self._amb.close()      # 환경음은 창과 함께 끈다
@@ -12973,6 +13423,7 @@ class Mascot:
                             pass
                         break
                 setattr(self, _nm, None)
+            self._keytap_stop = True
             if self._kb is not None:
                 self._kb.stop()
             if self._ms is not None:
@@ -16658,7 +17109,13 @@ class Mascot:
                 return self._own_tick(now, idle)
             if self._ws_lost:         # 기존 타이머가 돌아왔다 — 다시 따라간다
                 self._ws_lost = False
-            self.work_secs = float(d.get("total", 0))
+            # 지난 작업일 몫이면 오늘 일한 시간이 아니다 — 0 으로 본다.
+            # 에이전트가 어제 세션을 복구해 들고 있는 동안 그 누적이 오늘
+            # 기록·카드 기준점에 박혀, 카드가 0초에 몇 시간씩 굳었다 (11/12).
+            # 날짜를 안 싣는 옛 에이전트는 예전처럼 그대로 따른다.
+            day9 = d.get("day")
+            self.work_secs = (float(d.get("total", 0))
+                              if not day9 or day9 == self._my_workday() else 0.0)
             if d.get("active"):
                 state = "work"
             elif d.get("idle") or idle >= self.idle_thr:
@@ -21421,6 +21878,8 @@ class Mascot:
                             pass
 
         def menu(e):
+            if self._strip_rc(e):        # 띠 위를 누른 우클릭이 샌 것 (지뢰 244)
+                return None
             if self._mag_hit(e) or inroot(e):
                 return self._menu_pop(self._lay_ev(e))
 
@@ -28147,6 +28606,37 @@ class Mascot:
 
     def _strip_click(self):
         self._safe("pomo_win", self._pomo_win)
+
+    def _strip_rc(self, e):
+        """이 우클릭이 띠(친구들·데드라인 시계) 위를 누른 것인데 다른 창으로
+        갔으면 그 띠의 메뉴를 띄운다. 처리했으면 True.
+
+        맥 Tk 는 우클릭을 눌린 창이 아니라 **key 창**으로 보낸다 — 띠가 맨
+        앞이어도 본체가 key 창이면 본체 메뉴가 떴다 (사가 제보 · 지뢰 244).
+        왼클릭은 눌린 창으로 간다. 그 사건의 화면 좌표는 맞으므로 그것으로
+        가른다. 윈도우는 사건이 제자리로 가서 이 길을 안 쓴다.
+        """
+        if not IS_MAC:
+            return False
+        try:
+            xr, yr = int(e.x_root), int(e.y_root)
+        except (AttributeError, TypeError, ValueError):
+            return False
+        for st in (getattr(self, "_strip", None), getattr(self, "_dl_strip", None)):
+            if st is None or not st.visible:
+                continue
+            if not (st.x <= xr < st.x + st.w and st.y <= yr < st.y + st.h):
+                continue
+            w9, top9 = str(getattr(e, "widget", "")), str(st.top)
+            if w9 == top9 or w9.startswith(top9 + "."):
+                return False              # 제대로 띠에 왔다 — 띠가 처리한다
+            # 같은 사건이 위젯 쪽과 bind_all 쪽으로 두 번 온다
+            key9 = (getattr(e, "serial", None), getattr(e, "time", None))
+            if key9 != self._strip_rc_last:
+                self._strip_rc_last = key9
+                st.on_menu(xr - st.x, yr - st.y, xr, yr)
+            return True
+        return False
 
     def _strip_seat(self, slot, h, name="seat"):
         """앉은 그림 (PIL·캐시). name 은 seat / seat_pen / seat_pen2 —
@@ -37867,6 +38357,8 @@ class Mascot:
         cv.bind("<Button-1>", lambda e: self._safe("bgm_click", on_press, e))
 
         def on_rclick(e):
+            if self._strip_rc(e):        # 띠 위를 누른 우클릭이 샌 것 (지뢰 244)
+                return
             # 목록 단추 우클릭 → 프리셋 설정 창 (이름·대표 목록 · 요청)
             act, dat = find(e.x, e.y)
             if act == "set":
@@ -39061,7 +39553,10 @@ class Mascot:
 
         self._pet_drawn = []
         try:
-            state = self._timer_tick(now, idle) if self.timer_on else "idle"
+            # 재기는 표시와 무관하게 늘 돈다 — 카드만 숨긴다 (하독 요청
+            # 11/30). 예전에는 표시를 끄면 시간·레벨·하루 기록·06시 넘김이
+            # 통째로 멈췄다.
+            state = self._timer_tick(now, idle)
         except Exception as e:
             # 조용히 'idle' 로 물러나면 숫자가 굳은 채로 몇 날이고 간다.
             # 무엇이 터졌는지 세어 두고 방에도 실어 보낸다 (지뢰 51).
@@ -40002,10 +40497,14 @@ class Mascot:
 
     def _bd_bind_menu(self, w, fn):
         """우클릭을 건다. 맥 Tk 는 우클릭이 <Button-2> 이고 Ctrl+클릭도 우클릭이다."""
-        w.bind("<Button-3>", fn)
+        def fn9(e):
+            if self._strip_rc(e):        # 띠 위를 누른 우클릭이 샌 것 (지뢰 244)
+                return None
+            return fn(e)
+        w.bind("<Button-3>", fn9)
         if IS_MAC:
-            w.bind("<Button-2>", fn)
-            w.bind("<Control-Button-1>", fn)
+            w.bind("<Button-2>", fn9)
+            w.bind("<Control-Button-1>", fn9)
 
     def _bd_bind_key(self, w, key, fn):
         """Ctrl+<key> 를 건다 — 맥은 ⌘ 도 같이."""
@@ -50519,8 +51018,7 @@ class Mascot:
         이쪽이 닫히는 순간 캐릭터가 하나도 안 남는다.
         """
         import subprocess
-        if self.timer_on:
-            self._timer_save()
+        self._timer_save()           # 표시를 꺼 둬도 잰 것은 남긴다
         self._safe("todo_save", self._todo_save)
         release_instance_lock()
         try:
@@ -69981,6 +70479,8 @@ class Mascot:
 
     def _room_rclick(self, e):
         """우클릭 — 남의 노래 말풍선이면 좋아요를 보낸다."""
+        if self._strip_rc(e):            # 띠 위를 누른 우클릭이 샌 것 (지뢰 244)
+            return
         for slot, (box, url) in list(self._room_song_hits.items()):
             if not (box[0] <= e.x <= box[2] and box[1] <= e.y <= box[3]):
                 continue

@@ -1,7 +1,7 @@
 {
- "version": 1792341548,
+ "version": 1796038107,
  "files": {
-  "mascot.py": "2bc7a7958311ec454af65ce9d22ac9103dbd526927f5e0ba538011a5c2079be2",
+  "mascot.py": "fa7842f1c0482ebc23db5e44daa4c2dceb3421c73282c7a67d3bdf974c9801c9",
   "parts_hadok/arm_key.png": "0a258a5c76b0d7cde4da894426fc84ba7e404b3432b1572918e2fc7d4da30e4e",
   "parts_hadok/arm_pen.png": "f8d710b51a0d5b49591d2239ef8532466e7050bc121676b564f3cde826d50eed",
   "parts_hadok/arm_right.png": "fdc721a3768d8bbd1b51f66f48358978be76dace594fa5a3b69514b87d168cc2",
@@ -581,6 +581,9 @@
   "stickers/__init__.py": "d77e3dc92cb353dced8d192c140643c6458bc3901facdf2e0a0d0830fa4244b7",
   "youtube_player.py": "cfe04eb4c6a7fb3f9470ad1cf539d384341bf104fb10ba891d430952cf2f6efe"
  },
- "notes": [],
- "silent": true
+ "notes": [
+  "요청하신 기능이 들어갔어요! 작업 타이머 표시를 꺼 둬도 이제 타이머가 계속 돌아가요",
+  "카드만 숨고, 작업 시간·레벨·하루 기록·홈의 오늘 시간은 그대로 쌓여요",
+  "숨긴 상태에서도 우클릭 메뉴의 '작업 종료'로 하루를 마무리할 수 있어요"
+ ]
 }
